@@ -14203,6 +14203,38 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             return await self._handle_goal_command(event)
         return "Agent is running — use /goal status / pause / clear / wait mid-run, or /stop before setting a new goal."
 
+    async def _apply_identity_profile_route(self, event: MessageEvent) -> bool:
+        """Apply one exact user route or send a safe fail-closed response."""
+        from gateway.identity_profile_routes import resolve_identity_profile_route
+        from hermes_cli.profiles import profile_exists
+
+        decision = resolve_identity_profile_route(
+            self.config,
+            event.source,
+            profile_exists=profile_exists,
+        )
+        if not decision.matched or decision.available:
+            return True
+
+        logger.warning(
+            "Identity profile route unavailable: platform=%s chat_type=%s "
+            "user=%s reason=%s",
+            event.source.platform.value if event.source.platform else "unknown",
+            event.source.chat_type,
+            event.source.user_id,
+            decision.reason,
+        )
+        event.source.adapter_owner_profile = "default"
+        adapter = self._adapter_for_source(event.source)
+        if adapter is not None:
+            await adapter.send(
+                event.source.chat_id,
+                "The TTT contributor workspace is currently unavailable. "
+                "Your request was not sent to the main workspace. Please contact Joel.",
+                metadata=self._thread_metadata_for_source(event.source),
+            )
+        return False
+
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
         """
         Handle an incoming message from any platform.
@@ -14273,6 +14305,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # clock is what the idle predicate (gateway/scale_to_zero.is_idle) reads.
         if not is_internal:
             self._scale_to_zero_note_real_inbound()
+
+        # Resolve exact user-to-profile routes before plugin hooks, auth, or
+        # session lookup. A matched bad route is quarantined rather than
+        # falling through into the default workspace.
+        if not is_internal and not await self._apply_identity_profile_route(event):
+            return None
 
         # Fire pre_gateway_dispatch plugin hook for user-originated messages.
         # Plugins receive the MessageEvent and may return a dict influencing flow:

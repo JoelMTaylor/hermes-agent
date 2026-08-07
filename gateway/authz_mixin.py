@@ -151,7 +151,8 @@ class GatewayAuthorizationMixin:
         # SimpleNamespace and omit ``profile`` (see AGENTS.md pitfall #17).
         return self._authorization_adapter(
             getattr(source, "platform", None),
-            getattr(source, "profile", None),
+            getattr(source, "adapter_owner_profile", None)
+            or getattr(source, "profile", None),
         )
 
     def _registered_transport_adapter(self, source: SessionSource):

@@ -955,6 +955,10 @@ class GatewayConfig:
     # dict with: name, platform, profile, and optional guild_id/chat_id/thread_id.
     profile_routes: list = field(default_factory=list)
 
+    # Local exact user-identity routes for profiles that share the default
+    # platform adapter. Kept separate from upstream scope-based profile_routes.
+    identity_profile_routes: list = field(default_factory=list)
+
     def __post_init__(self) -> None:
         self.systemd_watchdog_seconds = coerce_systemd_watchdog_seconds(
             self.systemd_watchdog_seconds
@@ -1079,6 +1083,9 @@ class GatewayConfig:
                 asdict(r) if is_dataclass(r) and not isinstance(r, type) else r
                 for r in self.profile_routes
             ],
+            "identity_profile_routes": [
+                route.to_dict() for route in self.identity_profile_routes
+            ],
         }
     
     @classmethod
@@ -1188,6 +1195,16 @@ class GatewayConfig:
         # Parse profile routes (validated by gateway.profile_routing)
         from gateway.profile_routing import parse_profile_routes
         profile_routes = parse_profile_routes(data.get("profile_routes") or [])
+        from gateway.identity_profile_routes import parse_identity_profile_routes
+        identity_profile_routes_raw = data.get("identity_profile_routes")
+        if identity_profile_routes_raw is None:
+            identity_profile_routes_raw = nested_gateway.get(
+                "identity_profile_routes",
+                [],
+            )
+        identity_profile_routes = parse_identity_profile_routes(
+            identity_profile_routes_raw
+        )
 
         return cls(
             platforms=platforms,
@@ -1214,6 +1231,7 @@ class GatewayConfig:
             streaming=StreamingConfig.from_dict(data.get("streaming", {})),
             session_store_max_age_days=session_store_max_age_days,
             profile_routes=profile_routes,
+            identity_profile_routes=identity_profile_routes,
         )
 
     def get_unauthorized_dm_behavior(self, platform: Optional[Platform] = None) -> str:
@@ -1358,6 +1376,12 @@ def load_gateway_config() -> GatewayConfig:
                 _pr = gateway_section.get("profile_routes")
             if isinstance(_pr, list):
                 gw_data["profile_routes"] = _pr
+
+            _identity_routes = yaml_cfg.get("identity_profile_routes")
+            if _identity_routes is None and isinstance(gateway_section, dict):
+                _identity_routes = gateway_section.get("identity_profile_routes")
+            if isinstance(_identity_routes, list):
+                gw_data["identity_profile_routes"] = _identity_routes
 
             if isinstance(gateway_section, dict):
                 if "multiplex_profiles" in gateway_section and "multiplex_profiles" not in gw_data:
