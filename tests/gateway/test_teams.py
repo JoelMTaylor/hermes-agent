@@ -1005,10 +1005,11 @@ class TestTeamsAttachmentClassification:
 
 
 class _FakeAiohttpResponse:
-    def __init__(self, status: int, payload, text_body: str = ""):
+    def __init__(self, status: int, payload, text_body: str = "", headers=None):
         self.status = status
         self._payload = payload
         self._text = text_body or (str(payload) if payload is not None else "")
+        self.headers = headers or {}
 
     async def json(self):
         return self._payload
@@ -1074,7 +1075,14 @@ class TestTeamsStandaloneSend:
             "hello cron",
         )
 
-        assert result == {"success": True, "message_id": "msg-99"}
+        assert result == {
+            "success": True,
+            "message_id": "msg-99",
+            "confirmed": True,
+            "accepted": False,
+            "http_status": 200,
+            "request_id": None,
+        }
         assert len(session.calls) == 2
 
         token_url, token_kwargs = session.calls[0]
@@ -1090,6 +1098,110 @@ class TestTeamsStandaloneSend:
         assert activity_kwargs["headers"]["Authorization"] == "Bearer the-token"
         assert activity_kwargs["json"]["text"] == "hello cron"
         assert activity_kwargs["json"]["type"] == "message"
+
+    @pytest.mark.asyncio
+    async def test_standalone_send_posts_reply_to_existing_channel_thread(
+        self,
+        monkeypatch,
+    ):
+        monkeypatch.setenv("TEAMS_CLIENT_ID", "client-id")
+        monkeypatch.setenv("TEAMS_CLIENT_SECRET", "secret")
+        monkeypatch.setenv("TEAMS_TENANT_ID", "tenant")
+        session = _FakeAiohttpSession([
+            _FakeAiohttpResponse(200, {"access_token": "the-token"}),
+            _FakeAiohttpResponse(200, {"id": "reply-1"}),
+        ])
+        _install_fake_aiohttp(monkeypatch, session)
+
+        result = await _teams_mod._standalone_send(
+            PlatformConfig(enabled=True, extra={}),
+            "19:channel@thread.tacv2",
+            "Stage 5 started",
+            thread_id="1784248780200",
+        )
+
+        assert result["message_id"] == "reply-1"
+        activity_url, activity_kwargs = session.calls[1]
+        assert activity_url.endswith("/activities/1784248780200")
+        assert activity_kwargs["json"]["replyToId"] == "1784248780200"
+
+    @pytest.mark.asyncio
+    async def test_standalone_send_posts_local_image_attachment(
+        self,
+        monkeypatch,
+        tmp_path,
+    ):
+        monkeypatch.setenv("TEAMS_CLIENT_ID", "client-id")
+        monkeypatch.setenv("TEAMS_CLIENT_SECRET", "secret")
+        monkeypatch.setenv("TEAMS_TENANT_ID", "tenant")
+        image = tmp_path / "banner.png"
+        image.write_bytes(b"\x89PNG\r\n\x1a\nexample")
+        session = _FakeAiohttpSession([
+            _FakeAiohttpResponse(200, {"access_token": "the-token"}),
+            _FakeAiohttpResponse(200, {"id": "image-1"}),
+        ])
+        _install_fake_aiohttp(monkeypatch, session)
+
+        result = await _teams_mod._standalone_send(
+            PlatformConfig(enabled=True, extra={}),
+            "19:abc@thread.skype",
+            "Approved banner",
+            media_files=[(str(image), False)],
+        )
+
+        assert result["message_id"] == "image-1"
+        attachment = session.calls[1][1]["json"]["attachments"][0]
+        assert attachment["contentType"] == "image/png"
+        assert attachment["name"] == "banner.png"
+        assert attachment["contentUrl"].startswith("data:image/png;base64,")
+
+    @pytest.mark.asyncio
+    async def test_standalone_send_preserves_unconfirmed_202_receipt(
+        self,
+        monkeypatch,
+    ):
+        monkeypatch.setenv("TEAMS_CLIENT_ID", "client-id")
+        monkeypatch.setenv("TEAMS_CLIENT_SECRET", "secret")
+        monkeypatch.setenv("TEAMS_TENANT_ID", "tenant")
+        session = _FakeAiohttpSession([
+            _FakeAiohttpResponse(200, {"access_token": "the-token"}),
+            _FakeAiohttpResponse(
+                202,
+                None,
+                text_body="",
+                headers={"x-ms-request-id": "request-123"},
+            ),
+        ])
+        _install_fake_aiohttp(monkeypatch, session)
+
+        result = await _teams_mod._standalone_send(
+            PlatformConfig(enabled=True, extra={}),
+            "19:abc@thread.skype",
+            "Accepted asynchronously",
+        )
+
+        assert result == {
+            "success": True,
+            "message_id": None,
+            "confirmed": False,
+            "accepted": True,
+            "http_status": 202,
+            "request_id": "request-123",
+        }
+
+    @pytest.mark.asyncio
+    async def test_standalone_send_returns_error_when_unconfigured(self, monkeypatch):
+        for var in ("TEAMS_CLIENT_ID", "TEAMS_CLIENT_SECRET", "TEAMS_TENANT_ID"):
+            monkeypatch.delenv(var, raising=False)
+
+        result = await _teams_mod._standalone_send(
+            PlatformConfig(enabled=True, extra={}),
+            "19:abc@thread.skype",
+            "hi",
+        )
+
+        assert "error" in result
+        assert "TEAMS_CLIENT_ID" in result["error"]
 
 
     @pytest.mark.asyncio
@@ -1150,5 +1262,4 @@ class TestTeamsMediaAttachments:
         result = await adapter.send_document("19:abc@thread.v2", str(doc))
         assert result.success
         adapter._app.send.assert_awaited_once()
-
 

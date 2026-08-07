@@ -24,6 +24,10 @@ _FEISHU_TARGET_RE = re.compile(r"^\s*((?:oc|ou|on|chat|open)_[-A-Za-z0-9]+)(?::(
 # complete native ID as one explicit target instead of parsing the colon as a
 # generic thread separator or falling back to the configured home channel.
 _TEAMS_TARGET_RE = re.compile(r"^\s*([A-Za-z0-9:@\-_.]+)\s*$")
+_TEAMS_THREAD_TARGET_RE = re.compile(
+    r"^\s*([A-Za-z0-9:@\-_.]+);messageid=([A-Za-z0-9:@\-_.]+)\s*$",
+    re.IGNORECASE,
+)
 # Slack conversation IDs: C (public channel), G (private/group channel), D (DM).
 # Must be uppercase alphanumeric, 9+ chars. User IDs (U...) are parsed as
 # explicit user targets (``user:U...``) and are converted to D... conversations
@@ -231,11 +235,16 @@ SEND_MESSAGE_SCHEMA = {
             },
             "emoji": {
                 "type": "string",
-                "description": "For action='react': the emoji to react with (e.g. '❤️'). On iMessage, ❤️👍👎😂‼️❓ render as native tapbacks; other emoji use custom-emoji reactions."
+                "description": "For action='react': the emoji to react with (e.g. '❤️'). Teams supports common status reactions and explicit Teams reaction IDs; iMessage supports tapbacks and custom emoji."
             },
             "message_id": {
                 "type": "string",
                 "description": "For action='react'/'unreact': id of the message to react to. Omit to target the most recent message received in that chat (usually the one being replied to)."
+            },
+            "mentions": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "For Teams sends only: members to notify with native @mentions. Values may be display names, UPNs/emails, Teams member IDs, or AAD object IDs."
             }
         },
         "required": []
@@ -274,7 +283,7 @@ def _handle_react(args, remove=False):
 
     Only adapters that expose ``add_reaction(chat_id, emoji, message_id)`` /
     ``remove_reaction(chat_id, message_id)`` coroutines support this (e.g.
-    photon/iMessage tapbacks). Requires the gateway to be running in this
+    Teams or photon/iMessage tapbacks). Requires the gateway to be running in this
     process — there is no standalone fallback, since reacting needs the
     adapter's live message-id state.
     """
@@ -369,6 +378,18 @@ def _handle_send(args):
 
     parts = target.split(":", 1)
     platform_name = parts[0].strip().lower()
+    mentions = args.get("mentions") or []
+    if isinstance(mentions, str):
+        mentions = [mentions]
+    if not isinstance(mentions, list) or any(
+        not isinstance(value, str) for value in mentions
+    ):
+        return tool_error("'mentions' must be a list of strings")
+    mentions = [value.strip() for value in mentions if value.strip()]
+    if mentions and platform_name != "teams":
+        return tool_error(
+            "Native 'mentions' are currently supported only for Microsoft Teams"
+        )
     target_ref = parts[1].strip() if len(parts) > 1 else None
     chat_id = None
     thread_id = None
@@ -492,15 +513,20 @@ def _handle_send(args):
 
     try:
         from model_tools import _run_async
+        send_kwargs = {
+            "thread_id": thread_id,
+            "media_files": media_files,
+            "force_document": force_document_attachments,
+        }
+        if mentions:
+            send_kwargs["mentions"] = mentions
         result = _run_async(
             _send_to_platform(
                 platform,
                 pconfig,
                 chat_id,
                 cleaned_message,
-                thread_id=thread_id,
-                media_files=media_files,
-                force_document=force_document_attachments,
+                **send_kwargs,
             )
         )
         if used_home_channel and isinstance(result, dict) and result.get("success"):
@@ -550,6 +576,9 @@ def _parse_target_ref(platform_name: str, target_ref: str):
         if match:
             return match.group(1), match.group(2), True
     if platform_name == "teams":
+        thread_match = _TEAMS_THREAD_TARGET_RE.fullmatch(target_ref)
+        if thread_match:
+            return thread_match.group(1), thread_match.group(2), True
         match = _TEAMS_TARGET_RE.fullmatch(target_ref)
         if match:
             return match.group(1), None, True
@@ -703,6 +732,7 @@ async def _send_via_adapter(
     thread_id=None,
     media_files=None,
     force_document=False,
+    mentions=None,
 ):
     """Send a message via a live gateway adapter, with a standalone fallback
     for out-of-process callers (e.g. cron running separately from the gateway).
@@ -735,6 +765,8 @@ async def _send_via_adapter(
                     metadata["thread_id"] = thread_id
                 if platform_name == "ntfy" and chat_id:
                     metadata["publish_topic"] = chat_id
+                if mentions:
+                    metadata["mentions"] = list(mentions)
                 if not metadata:
                     metadata = None
                 result = await adapter.send(chat_id=chat_id, content=chunk, metadata=metadata)
@@ -754,6 +786,13 @@ async def _send_via_adapter(
         entry = None
 
     if entry is not None and entry.standalone_sender_fn is not None:
+        if mentions:
+            return {
+                "error": (
+                    "Teams native mentions require the live gateway adapter; "
+                    "run this send from a Teams agent session or omit mentions"
+                )
+            }
         try:
             result = await entry.standalone_sender_fn(
                 pconfig,
@@ -789,7 +828,16 @@ async def _send_via_adapter(
     }
 
 
-async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None, media_files=None, force_document=False):
+async def _send_to_platform(
+    platform,
+    pconfig,
+    chat_id,
+    message,
+    thread_id=None,
+    media_files=None,
+    force_document=False,
+    mentions=None,
+):
     """Route a message to the appropriate platform sender.
 
     Long messages are automatically chunked to fit within platform limits
@@ -1086,6 +1134,34 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
             last_result = result
         return last_result
 
+    # --- Teams: Bot Framework attachments through the plugin's standalone
+    # sender. Mention-bearing sends still require the live adapter so it can
+    # resolve selectors against conversation members.
+    if platform == Platform("teams") and media_files and not mentions:
+        from gateway.platform_registry import platform_registry as _pr_teams
+        from hermes_cli.plugins import discover_plugins as _dp_teams
+
+        _dp_teams()
+        teams_entry = _pr_teams.get("teams")
+        if teams_entry is None or teams_entry.standalone_sender_fn is None:
+            return {
+                "error": "Teams plugin not registered or missing standalone_sender_fn"
+            }
+        last_result = None
+        for index, chunk in enumerate(chunks):
+            result = await teams_entry.standalone_sender_fn(
+                pconfig,
+                chat_id,
+                chunk,
+                media_files=media_files if index == len(chunks) - 1 else None,
+                thread_id=thread_id,
+                force_document=force_document,
+            )
+            if isinstance(result, dict) and result.get("error"):
+                return result
+            last_result = result
+        return last_result
+
     # --- Slack: prefer the live gateway adapter, then the plugin's
     # standalone sender.  The live adapter is multi-workspace aware (it maps
     # channels to the workspace client that owns them) and honors adapter-side
@@ -1116,7 +1192,7 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
     if media_files and not message.strip():
         return {
             "error": (
-                f"send_message MEDIA delivery is currently only supported for telegram, discord, matrix, weixin, signal, yuanbao, feishu, whatsapp and slack; "
+                f"send_message MEDIA delivery is currently only supported for telegram, discord, matrix, weixin, signal, yuanbao, feishu, whatsapp, slack and teams; "
                 f"target {platform.value} had only media attachments"
             )
         }
@@ -1124,7 +1200,7 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
     if media_files:
         warning = (
             f"MEDIA attachments were omitted for {platform.value}; "
-            "native send_message media delivery is currently only supported for telegram, discord, matrix, weixin, signal, yuanbao, feishu, whatsapp and slack"
+            "native send_message media delivery is currently only supported for telegram, discord, matrix, weixin, signal, yuanbao, feishu, whatsapp, slack and teams"
         )
 
     last_result = None
@@ -1160,6 +1236,7 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
                 thread_id=thread_id,
                 media_files=media_files,
                 force_document=force_document,
+                mentions=mentions,
             )
 
         if isinstance(result, dict) and result.get("error"):

@@ -612,10 +612,9 @@ async def _standalone_send(
     env var.  ``chat_id`` is validated to match the documented Bot
     Framework ID character set so it cannot escape the URL path.
 
-    ``media_files`` and ``force_document`` are accepted for signature
-    parity but not implemented for the standalone path; messages with
-    attachments will send as text-only.  The live adapter handles
-    attachments via the SDK.
+    ``media_files`` are encoded as Bot Framework attachment payloads so
+    out-of-process workers retain native-delivery semantics. ``force_document``
+    is accepted for signature parity; Teams uses the attachment MIME type.
     """
     extra = getattr(pconfig, "extra", {}) or {}
     client_id = os.getenv("TEAMS_CLIENT_ID") or extra.get("client_id", "")
@@ -649,6 +648,15 @@ async def _standalone_send(
 
     token_url = f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token"
     activities_url = f"{service_url}v3/conversations/{chat_id}/activities"
+    if thread_id:
+        if not _TEAMS_CONV_ID_RE.match(str(thread_id)):
+            return {
+                "error": (
+                    "Teams standalone send: thread_id contains characters "
+                    "outside the expected set"
+                )
+            }
+        activities_url = f"{activities_url}/{thread_id}"
 
     if not AIOHTTP_AVAILABLE:
         return {"error": "Teams standalone send: aiohttp not installed"}
@@ -684,6 +692,50 @@ async def _standalone_send(
                 "text": message,
                 "textFormat": "markdown",
             }
+            if media_files:
+                import base64
+                import mimetypes
+                from pathlib import Path
+
+                attachments = []
+                for media_item in media_files:
+                    source = str(
+                        media_item[0]
+                        if isinstance(media_item, (list, tuple))
+                        else media_item
+                    )
+                    if source.startswith(("https://", "http://")):
+                        content_url = source
+                        name = Path(source.split("?", 1)[0]).name or "attachment"
+                    else:
+                        path = Path(source.removeprefix("file://"))
+                        if not path.is_file():
+                            return {
+                                "error": (
+                                    "Teams standalone send: media file not "
+                                    f"found: {path.name}"
+                                )
+                            }
+                        mime_type = (
+                            mimetypes.guess_type(path.name)[0]
+                            or "application/octet-stream"
+                        )
+                        content_url = (
+                            f"data:{mime_type};base64,"
+                            f"{base64.b64encode(path.read_bytes()).decode()}"
+                        )
+                        name = path.name
+                    attachments.append({
+                        "contentType": (
+                            mimetypes.guess_type(name)[0]
+                            or "application/octet-stream"
+                        ),
+                        "contentUrl": content_url,
+                        "name": name,
+                    })
+                activity["attachments"] = attachments
+            if thread_id:
+                activity["replyToId"] = str(thread_id)
             async with session.post(
                 activities_url,
                 json=activity,
@@ -696,10 +748,34 @@ async def _standalone_send(
                 if send_resp.status >= 400:
                     body = await send_resp.text()
                     return {"error": f"Teams standalone send: activity post failed ({send_resp.status}): {body[:300]}"}
-                send_payload = await send_resp.json()
+                body = await send_resp.text()
+                if body.strip():
+                    try:
+                        send_payload = await send_resp.json()
+                    except Exception:
+                        try:
+                            send_payload = json.loads(body)
+                        except (TypeError, ValueError):
+                            return {
+                                "error": (
+                                    "Teams standalone send: activity response "
+                                    f"was not valid JSON ({send_resp.status})"
+                                )
+                            }
+                else:
+                    send_payload = {}
+                response_headers = getattr(send_resp, "headers", {})
+                request_id = (
+                    response_headers.get("x-ms-request-id")
+                    or response_headers.get("request-id")
+                )
         return {
             "success": True,
             "message_id": send_payload.get("id"),
+            "confirmed": bool(send_payload.get("id")),
+            "accepted": send_resp.status == 202,
+            "http_status": send_resp.status,
+            "request_id": request_id,
         }
     except asyncio.CancelledError:
         raise

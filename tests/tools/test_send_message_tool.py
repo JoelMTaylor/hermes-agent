@@ -276,6 +276,54 @@ def _ensure_slack_mock(monkeypatch):
 
 class TestSendMessageTool:
 
+    def test_teams_send_passes_native_mentions_to_adapter_route(self):
+        teams_cfg = SimpleNamespace(enabled=True, token=None, extra={})
+        config = SimpleNamespace(
+            platforms={Platform("teams"): teams_cfg},
+            get_home_channel=lambda _platform: None,
+        )
+
+        with patch("gateway.config.load_gateway_config", return_value=config), \
+             patch("tools.interrupt.is_interrupted", return_value=False), \
+             patch("model_tools._run_async", side_effect=_run_async_immediately), \
+             patch("tools.send_message_tool._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock, \
+             patch("gateway.mirror.mirror_to_session", return_value=True):
+            result = json.loads(
+                send_message_tool(
+                    {
+                        "action": "send",
+                        "target": "teams:19:conversation@thread.v2",
+                        "message": "Please review.",
+                        "mentions": ["Joel Taylor"],
+                    }
+                )
+            )
+
+        assert result["success"] is True
+        send_mock.assert_awaited_once_with(
+            Platform("teams"),
+            teams_cfg,
+            "19:conversation@thread.v2",
+            "Please review.",
+            thread_id=None,
+            media_files=[],
+            force_document=False,
+            mentions=["Joel Taylor"],
+        )
+
+    def test_mentions_rejected_for_non_teams_platform(self):
+        result = json.loads(
+            send_message_tool({
+                "action": "send",
+                "target": "telegram:-1001",
+                "message": "Please review.",
+                "mentions": ["Joel"],
+            })
+        )
+
+        assert "success" not in result
+        assert "only for Microsoft Teams" in result["error"]
+
     def test_ntfy_topic_target_bypasses_channel_directory(self):
         ntfy_platform = Platform("ntfy")
         ntfy_cfg = SimpleNamespace(enabled=True, token=None, extra={"topic": "hermes-in"})
@@ -867,6 +915,10 @@ class TestParseTargetRef:
             # Teams: native conversation IDs are opaque and may contain a colon.
             ("teams", "a:19i4vf5ZOO6B536FvCoq6ZwUfL9VnnynDp_3VZb-XThQdbf",
              "a:19i4vf5ZOO6B536FvCoq6ZwUfL9VnnynDp_3VZb-XThQdbf", None),
+            ("teams", "19:channel@thread.tacv2;messageid=1784248780200",
+             "19:channel@thread.tacv2", "1784248780200"),
+            # Ntfy topics are explicit opaque targets.
+            ("ntfy", "alerts-channel", "alerts-channel", None),
             # Discord: snowflake, optional :thread, surrounding whitespace
             ("discord", "-1001234567890:17585", "-1001234567890", "17585"),
             ("discord", "1003724596514", "1003724596514", None),
