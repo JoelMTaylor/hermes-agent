@@ -27,14 +27,18 @@ def _clear_auth_env(monkeypatch) -> None:
         monkeypatch.delenv(key, raising=False)
 
 
-def _make_event(text: str = "hello", platform: Platform = Platform.WHATSAPP) -> MessageEvent:
+def _make_event(
+    text: str = "hello",
+    platform: Platform = Platform.WHATSAPP,
+    user_id: str = "15551234567@s.whatsapp.net",
+) -> MessageEvent:
     return MessageEvent(
         text=text,
         message_id="m1",
         source=SessionSource(
             platform=platform,
-            user_id="15551234567@s.whatsapp.net",
-            chat_id="15551234567@s.whatsapp.net",
+            user_id=user_id,
+            chat_id=user_id,
             user_name="tester",
             chat_type="dm",
         ),
@@ -118,3 +122,50 @@ async def test_hook_fires_without_session_store_attribute(monkeypatch):
     # Hook actually fired (skip short-circuited before auth) with a None store.
     assert seen == {"session_store": None}
     adapter.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_authenticated_hook_can_reply_before_agent_dispatch(monkeypatch):
+    _clear_auth_env(monkeypatch)
+    monkeypatch.setenv("WHATSAPP_ALLOWED_USERS", "*")
+    calls = []
+
+    def _fake_hook(name, **kwargs):
+        calls.append(name)
+        if name == "authorized_gateway_dispatch":
+            return [{"action": "reply", "text": "deterministic reply"}]
+        return []
+
+    monkeypatch.setattr("hermes_cli.plugins.invoke_hook", _fake_hook)
+    runner, _adapter = _make_runner(Platform.WHATSAPP)
+    runner._handle_message_with_agent = AsyncMock(return_value="agent reply")
+
+    result = await runner._handle_message(
+        _make_event("1", user_id="15557654321@s.whatsapp.net")
+    )
+
+    assert result == "deterministic reply"
+    assert "authorized_gateway_dispatch" in calls
+    runner._handle_message_with_agent.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_authenticated_hook_never_runs_for_unauthorized_sender(monkeypatch):
+    _clear_auth_env(monkeypatch)
+    calls = []
+
+    def _fake_hook(name, **kwargs):
+        calls.append(name)
+        return []
+
+    monkeypatch.setattr("hermes_cli.plugins.invoke_hook", _fake_hook)
+    runner, _adapter = _make_runner(Platform.WHATSAPP)
+    runner.pairing_store.generate_code.return_value = None
+
+    result = await runner._handle_message(
+        _make_event("1", user_id="15550000007@s.whatsapp.net")
+    )
+
+    assert result is None
+    assert "pre_gateway_dispatch" in calls
+    assert "authorized_gateway_dispatch" not in calls

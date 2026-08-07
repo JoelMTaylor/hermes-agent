@@ -171,6 +171,10 @@ VALID_HOOKS: Set[str] = {
     #   {"action": "allow"}  /  None             -> normal dispatch
     # Kwargs: event: MessageEvent, gateway: GatewayRunner, session_store.
     "pre_gateway_dispatch",
+    # Authenticated gateway interception. Fired only after profile routing and
+    # the normal user allowlist have succeeded. Exact-reply workflows may
+    # return reply/rewrite/skip/allow without trusting model interpretation.
+    "authorized_gateway_dispatch",
     # Approval lifecycle hooks. Fired by tools/approval.py when a dangerous
     # command needs an approval decision -- fires for CLI-interactive prompts,
     # gateway/ACP approvals, and smart-mode auxiliary-LLM decisions.
