@@ -83,6 +83,9 @@ async def test_internal_events_bypass_hook(monkeypatch):
 
     runner, _adapter = _make_runner(Platform.WHATSAPP)
     runner._handle_message_with_agent = _capture  # noqa: SLF001
+    runner._is_telegram_topic_root_lobby = MagicMock(
+        side_effect=AssertionError("Telegram topic check must not run for WhatsApp")
+    )
 
     event = _make_event("hi")
     event.internal = True
@@ -90,6 +93,7 @@ async def test_internal_events_bypass_hook(monkeypatch):
     # Even though the hook would say skip, internal events bypass it.
     await runner._handle_message(event)
     assert called["count"] == 0
+    runner._is_telegram_topic_root_lobby.assert_not_called()
 
 @pytest.mark.asyncio
 async def test_hook_fires_without_session_store_attribute(monkeypatch):
@@ -122,6 +126,26 @@ async def test_hook_fires_without_session_store_attribute(monkeypatch):
     # Hook actually fired (skip short-circuited before auth) with a None store.
     assert seen == {"session_store": None}
     adapter.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_non_telegram_message_skips_telegram_topic_check(monkeypatch):
+    _clear_auth_env(monkeypatch)
+    monkeypatch.setenv("WHATSAPP_ALLOWED_USERS", "*")
+    monkeypatch.setattr("hermes_cli.plugins.invoke_hook", lambda *_a, **_kw: [])
+
+    async def _capture(event, source, _quick_key, _run_generation):
+        return ""
+
+    runner, _adapter = _make_runner(Platform.WHATSAPP)
+    runner._handle_message_with_agent = _capture  # noqa: SLF001
+    runner._is_telegram_topic_root_lobby = MagicMock(
+        side_effect=AssertionError("Telegram topic check must not run for WhatsApp")
+    )
+
+    await runner._handle_message(_make_event("hi"))
+
+    runner._is_telegram_topic_root_lobby.assert_not_called()
 
 
 @pytest.mark.asyncio
