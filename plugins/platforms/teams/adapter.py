@@ -19,6 +19,7 @@ Configuration in config.yaml:
           tenant_id: "your-tenant-id"       # or TEAMS_TENANT_ID env var
           port: 3978                        # or TEAMS_PORT env var
           fetch_reply_context: false         # Graph fallback for channel replies
+          reactions: true                   # processing status reactions
 """
 
 from __future__ import annotations
@@ -830,6 +831,10 @@ class TeamsAdapter(BasePlatformAdapter):
         self._fetch_reply_context = _parse_bool(
             extra.get("fetch_reply_context"),
             default=False,
+        )
+        self._processing_reactions = _parse_bool(
+            extra.get("reactions"),
+            default=True,
         )
         self._port = _coerce_port(
             extra.get("port") or os.getenv("TEAMS_PORT", str(_DEFAULT_PORT))
@@ -1683,12 +1688,7 @@ class TeamsAdapter(BasePlatformAdapter):
 
     def _reactions_enabled(self) -> bool:
         """Return whether automatic processing-status reactions are enabled."""
-        return os.getenv("TEAMS_REACTIONS", "true").lower() not in {
-            "false",
-            "0",
-            "no",
-            "off",
-        }
+        return self._processing_reactions
 
     async def on_processing_start(self, event: MessageEvent) -> None:
         """Add an eyes reaction while Hermes processes an inbound message."""
