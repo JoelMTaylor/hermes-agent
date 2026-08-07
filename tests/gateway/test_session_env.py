@@ -167,7 +167,7 @@ def test_session_key_falls_back_to_os_environ(monkeypatch):
     assert get_session_env("HERMES_SESSION_KEY") == ""
 
 
-def test_session_id_set_via_contextvars(monkeypatch):
+def test_session_identity_set_via_contextvars(monkeypatch):
     """Session identity is isolated in contextvars and masks stale env state."""
     monkeypatch.setenv("HERMES_SESSION_ID", "stale-env-session")
 
