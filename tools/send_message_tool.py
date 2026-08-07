@@ -19,6 +19,11 @@ logger = logging.getLogger(__name__)
 
 _TELEGRAM_TOPIC_TARGET_RE = re.compile(r"^\s*(-?\d+)(?::(\d+))?\s*$")
 _FEISHU_TARGET_RE = re.compile(r"^\s*((?:oc|ou|on|chat|open)_[-A-Za-z0-9]+)(?::([-A-Za-z0-9_]+))?\s*$")
+# Bot Framework conversation IDs are opaque and may themselves contain a
+# colon (for example Teams one-to-one chats beginning with ``a:``). Treat the
+# complete native ID as one explicit target instead of parsing the colon as a
+# generic thread separator or falling back to the configured home channel.
+_TEAMS_TARGET_RE = re.compile(r"^\s*([A-Za-z0-9:@\-_.]+)\s*$")
 # Slack conversation IDs: C (public channel), G (private/group channel), D (DM).
 # Must be uppercase alphanumeric, 9+ chars. User IDs (U...) are parsed as
 # explicit user targets (``user:U...``) and are converted to D... conversations
@@ -544,6 +549,10 @@ def _parse_target_ref(platform_name: str, target_ref: str):
         match = _FEISHU_TARGET_RE.fullmatch(target_ref)
         if match:
             return match.group(1), match.group(2), True
+    if platform_name == "teams":
+        match = _TEAMS_TARGET_RE.fullmatch(target_ref)
+        if match:
+            return match.group(1), None, True
     if platform_name == "discord":
         match = _NUMERIC_TOPIC_RE.fullmatch(target_ref)
         if match:

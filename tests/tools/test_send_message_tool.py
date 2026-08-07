@@ -864,6 +864,9 @@ class TestParseTargetRef:
 
     def test_explicit_targets_round_trip_chat_and_thread(self):
         cases = [
+            # Teams: native conversation IDs are opaque and may contain a colon.
+            ("teams", "a:19i4vf5ZOO6B536FvCoq6ZwUfL9VnnynDp_3VZb-XThQdbf",
+             "a:19i4vf5ZOO6B536FvCoq6ZwUfL9VnnynDp_3VZb-XThQdbf", None),
             # Discord: snowflake, optional :thread, surrounding whitespace
             ("discord", "-1001234567890:17585", "-1001234567890", "17585"),
             ("discord", "1003724596514", "1003724596514", None),
@@ -915,6 +918,8 @@ class TestParseTargetRef:
 
     def test_non_explicit_targets_fall_through_to_resolution(self):
         cases = [
+            ("teams", "https://example.test/chat"),
+            ("teams", "../conversation"),
             ("matrix", "#general:matrix.org"),   # alias needs resolution
             ("signal", "  group:  "),            # empty group id
             ("signal", "+123"),                  # E.164 too short
